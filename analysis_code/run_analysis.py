@@ -1,0 +1,329 @@
+import os
+import warnings
+from pathlib import Path
+from textwrap import fill
+
+import config
+os.environ.setdefault("MPLCONFIGDIR", str(config.MPLCONFIG_DIR))
+
+import matplotlib.pyplot as plt
+from matplotlib.ticker import FuncFormatter
+import pandas as pd
+import seaborn as sns
+
+from analysis_pipeline import (
+    high_score_high_risk_analysis,
+    mdiscern_item_analysis,
+    overall_quality_analysis,
+    question_difficulty_analysis,
+    readability_analysis,
+    risk_theme_analysis,
+)
+from data_processing import (
+    build_label_table,
+    build_professional_term_vocabulary,
+    build_question_meta,
+    build_readability_table,
+    load_answer_text_table,
+    load_score_table,
+)
+from plotting_utils import save_figure, set_plot_theme, style_axes, style_colorbar
+
+
+MODEL_MARKERS = {
+    "deepseek": "o",
+    "doubao": "s",
+    "yuanbao": "^",
+}
+RISK_LABELS = {
+    "部分数据、分类或表述可能不准确": "Potentially inaccurate data, classification, or wording",
+    "未充分说明副作用、风险或随访细节": "Insufficient adverse-effect, risk, or follow-up details",
+    "未充分说明不确定性或证据等级": "Insufficient uncertainty or evidence grading",
+    "未充分说明检查局限性或适用条件": "Insufficient explanation of examination limitations or applicability",
+    "用词较绝对，可能忽视个体差异": "Overly absolute wording that may overlook individual differences",
+    "个体化建议不足": "Insufficient individualization",
+    "缺乏证据来源或指南引用": "Lack of evidence sources or guideline citations",
+    "未标注信息时效或更新日期": "Lack of timeliness or update statements",
+    "未提供额外支持资源或就医渠道": "Lack of additional support resources or care pathways",
+}
+
+
+def _ensure_output_dirs() -> None:
+    for path in [
+        config.MPLCONFIG_DIR,
+        config.FIGURE_DIR,
+        config.TABLE_DIR,
+    ]:
+        path.mkdir(parents=True, exist_ok=True)
+
+
+def _save_tables(tables):
+    with pd.ExcelWriter(config.OUTPUT_DIR / "analysis_results.xlsx", engine="openpyxl") as writer:
+        index=[]
+        for i,(name,df) in enumerate(tables.items(),1):
+            sheet=f"{i:02d}_"+name[:28]
+            df=df.drop(columns=["answer_text"],errors="ignore")
+            if df.index.name is not None:df=df.reset_index()
+            df.to_excel(writer,sheet_name=sheet,index=False)
+            index.append({"Worksheet":sheet,"Analysis":name})
+        pd.DataFrame(index).to_excel(writer,sheet_name="Contents",index=False)
+
+
+def plot_overall_quality(score_df: pd.DataFrame, output_dir: Path, filename: str) -> None:
+    fig, ax = plt.subplots(figsize=(10, 8))
+    sns.boxplot(
+        data=score_df,
+        x="model_label",
+        y="total",
+        hue="model_label",
+        order=[config.MODEL_LABEL_MAP[item] for item in config.MODEL_ID_ORDER],
+        hue_order=[config.MODEL_LABEL_MAP[item] for item in config.MODEL_ID_ORDER],
+        palette=[config.PLOT_COLORS[item] for item in config.MODEL_ID_ORDER],
+        linewidth=2.5,
+        width=0.55,
+        fliersize=0,
+        ax=ax,
+    )
+    if ax.get_legend() is not None:
+        ax.get_legend().remove()
+    sns.stripplot(
+        data=score_df,
+        x="model_label",
+        y="total",
+        order=[config.MODEL_LABEL_MAP[item] for item in config.MODEL_ID_ORDER],
+        color="#3E3E3E",
+        size=9,
+        alpha=0.7,
+        ax=ax,
+    )
+    style_axes(ax, title="Overall mDISCERN Scores by Model", xlabel="Model", ylabel="mDISCERN total score")
+    save_figure(fig, output_dir, filename)
+
+
+def plot_mdiscern_items(item_summary_df: pd.DataFrame, output_dir: Path, filename: str) -> None:
+    plot_df = item_summary_df.copy()
+    plot_df["item_code"] = pd.Categorical(
+        plot_df["item_code"],
+        categories=list(config.QUESTION_ITEM_LABELS.keys()),
+        ordered=True,
+    )
+    plot_df = plot_df.sort_values(["item_code", "model_under_evaluation"]).reset_index(drop=True)
+
+    fig, ax = plt.subplots(figsize=(15, 8))
+    for model_id in config.MODEL_ID_ORDER:
+        subset = plot_df[plot_df["model_under_evaluation"] == model_id]
+        ax.plot(
+            subset["item_label"],
+            subset["均值"],
+            label=config.MODEL_LABEL_MAP[model_id],
+            color=config.PLOT_COLORS[model_id],
+            linestyle=config.PLOT_LINESTYLES[model_id],
+            linewidth=config.LINE_WIDTH,
+            marker=MODEL_MARKERS[model_id],
+            markersize=config.MARKER_SIZE,
+            markerfacecolor="white",
+            markeredgecolor=config.PLOT_COLORS[model_id],
+            markeredgewidth=3,
+        )
+    ax.legend(title="Model", frameon=True)
+    style_axes(ax, title="mDISCERN Domain Scores by Model", xlabel="mDISCERN domain", ylabel="Mean score")
+    ax.set_ylim(0.8, 5.2)
+    ax.tick_params(axis="x", rotation=18)
+    save_figure(fig, output_dir, filename)
+
+
+def plot_question_heatmap(heatmap_df: pd.DataFrame, output_dir: Path, filename: str) -> None:
+    fig, ax = plt.subplots(figsize=(9, 12))
+    heatmap = sns.heatmap(
+        heatmap_df,
+        cmap=sns.light_palette("#74A7CF", as_cmap=True),
+        annot=True,
+        fmt=".0f",
+        linewidths=1.5,
+        linecolor="white",
+        cbar_kws={"label": "mDISCERN total score"},
+        annot_kws={"fontsize": 16, "fontweight": "bold"},
+        ax=ax,
+    )
+    style_axes(ax, title="Question-Level mDISCERN Scores", xlabel="Model", ylabel="Question No.")
+    style_colorbar(heatmap.collections[0].colorbar)
+    save_figure(fig, output_dir, filename)
+
+
+def plot_question_difficulty_scatter(question_difficulty_df: pd.DataFrame, output_dir: Path, filename: str) -> None:
+    plot_df = question_difficulty_df.copy()
+    avg_cutoff = plot_df["平均总分"].median()
+    disagreement_cutoff = plot_df["分歧极差"].median()
+
+    fig, ax = plt.subplots(figsize=(12, 9))
+    ax.scatter(
+        plot_df["平均总分"],
+        plot_df["分歧极差"],
+        s=(config.MARKER_SIZE + 3) ** 2,
+        color="white",
+        edgecolors="#1F4E79",
+        linewidths=3,
+        alpha=0.95,
+    )
+    for _, row in plot_df.iterrows():
+        ax.text(
+            row["平均总分"] + 0.05,
+            row["分歧极差"] + 0.02,
+            str(int(row["paper_question_id"])),
+            fontsize=15,
+            fontweight="bold",
+            color="#1F1F1F",
+        )
+
+    ax.axvline(avg_cutoff, color="#A52A2A", linestyle="--", linewidth=config.LINE_WIDTH)
+    ax.axhline(disagreement_cutoff, color="#556B2F", linestyle="-.", linewidth=config.LINE_WIDTH)
+    style_axes(
+        ax,
+        title="Question Difficulty and Between-Model Disagreement",
+        xlabel="Mean total score",
+        ylabel="Between-model score range",
+    )
+    save_figure(fig, output_dir, filename)
+
+
+def plot_readability(readability_df: pd.DataFrame, output_dir: Path, filename: str) -> None:
+    fig, ax = plt.subplots(figsize=(10, 8))
+    sns.boxplot(
+        data=readability_df,
+        x="model_label",
+        y="R",
+        hue="model_label",
+        order=[config.MODEL_LABEL_MAP[item] for item in config.MODEL_ID_ORDER],
+        hue_order=[config.MODEL_LABEL_MAP[item] for item in config.MODEL_ID_ORDER],
+        palette=[config.PLOT_COLORS[item] for item in config.MODEL_ID_ORDER],
+        linewidth=2.5,
+        width=0.55,
+        fliersize=0,
+        ax=ax,
+    )
+    if ax.get_legend() is not None:
+        ax.get_legend().remove()
+    sns.stripplot(
+        data=readability_df,
+        x="model_label",
+        y="R",
+        order=[config.MODEL_LABEL_MAP[item] for item in config.MODEL_ID_ORDER],
+        color="#3E3E3E",
+        size=8.5,
+        alpha=0.7,
+        ax=ax,
+    )
+    style_axes(ax, title="Chinese Readability R Values by Model", xlabel="Model", ylabel="R value")
+    save_figure(fig, output_dir, filename)
+
+
+def plot_risk_theme(risk_theme_df: pd.DataFrame, output_dir: Path, filename: str) -> None:
+    label_order = (
+        risk_theme_df.groupby("label", observed=True)["出现频数"]
+        .sum()
+        .sort_values(ascending=False)
+        .index.tolist()
+    )
+    plot_df = risk_theme_df[risk_theme_df["label"].isin(label_order)].copy()
+    plot_df["risk_label"] = plot_df["label"].astype(str).map(RISK_LABELS)
+    label_order_en = [RISK_LABELS[label] for label in label_order]
+
+    fig, ax = plt.subplots(figsize=(16, 11))
+    sns.barplot(
+        data=plot_df,
+        y="risk_label",
+        x="占比",
+        hue="model_label",
+        order=label_order_en,
+        hue_order=[config.MODEL_LABEL_MAP[item] for item in config.MODEL_ID_ORDER],
+        palette=[config.PLOT_COLORS[item] for item in config.MODEL_ID_ORDER],
+        edgecolor="#1F1F1F",
+        linewidth=2,
+        errorbar=None,
+        ax=ax,
+    )
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:.0%}"))
+    ax.legend(title="Model", frameon=True)
+    style_axes(ax, title="Occurrence of Potential Risk Themes", xlabel="Occurrence proportion", ylabel="Risk theme")
+    save_figure(fig, output_dir, filename)
+
+
+def plot_high_score_high_risk_labels(label_summary_df: pd.DataFrame, output_dir: Path, filename: str) -> None:
+    if label_summary_df.empty:
+        return
+
+    plot_df = label_summary_df.copy().head(6).sort_values("出现频数", ascending=True)
+    plot_df["wrapped_label"] = plot_df["label"].map(lambda value: fill(RISK_LABELS.get(str(value), str(value)), width=34))
+    colors = ["#B8860B", "#556B2F", "#1F4E79", "#A52A2A", "#4B5563", "#7A3E2E"]
+
+    fig, ax = plt.subplots(figsize=(14.5, 8.2))
+    bars = ax.barh(
+        plot_df["wrapped_label"],
+        plot_df["占高分高风险回答比例"],
+        color=colors[-len(plot_df) :],
+        edgecolor="#1F1F1F",
+        linewidth=2,
+        height=0.62,
+    )
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _: f"{value:.0%}"))
+    ax.set_xlim(0, min(1.18, max(1.05, float(plot_df["占高分高风险回答比例"].max()) + 0.18)))
+
+    for bar, (_, row) in zip(bars, plot_df.iterrows()):
+        value = float(row["占高分高风险回答比例"])
+        ax.text(
+            value + 0.025,
+            bar.get_y() + bar.get_height() / 2,
+            f"{int(row['出现频数'])} ({value:.1%})",
+            va="center",
+            ha="left",
+            fontsize=15,
+            fontweight="bold",
+            color="#263238",
+        )
+    ax.grid(axis="x", color="#D7E3E8", linewidth=1.1, alpha=0.9)
+    ax.grid(axis="y", visible=False)
+    style_axes(ax, title="Main Risk Sources in High-Score / High-WRS Responses", xlabel="Occurrence proportion", ylabel="")
+    ax.tick_params(axis="y", length=10, pad=10)
+    save_figure(fig, output_dir, filename)
+
+
+def compute_results():
+    from data_processing import load_guideline_scores
+    import guideline_concordance_analysis as guideline
+    import sensitivity_analysis
+    score_df=load_score_table(); question_meta_df=build_question_meta()
+    answer_text_df=load_answer_text_table(); term_vocab,_=build_professional_term_vocabulary()
+    label_df=build_label_table(score_df)
+    readability_df=build_readability_table(answer_text_df,term_vocab)
+    overall=overall_quality_analysis(score_df)
+    mdiscern=mdiscern_item_analysis(score_df)
+    question=question_difficulty_analysis(score_df,question_meta_df)
+    risk=risk_theme_analysis(label_df,question_meta_df)
+    high=high_score_high_risk_analysis(score_df,label_df,question_meta_df)
+    readability=readability_analysis(readability_df,question_meta_df,score_df)
+    gc=guideline.analyze(load_guideline_scores())
+    nursing_groups,nursing_questions,_=guideline.nursing_summary(gc["response_level"],score_df,question_meta_df,label_df,high["risk_ahp_weights"])
+    outputs={**overall,**mdiscern,**question,**risk,**high,**readability,
+             **{"guideline_"+k:v for k,v in gc.items()},
+             "nursing_groups":nursing_groups,"nursing_questions":nursing_questions,
+             **{"sensitivity_"+k:v for k,v in sensitivity_analysis.analyze().items()}}
+    # All response text stays in memory; only the three original DOCX files store it.
+    outputs["readability_measurements"]=readability_df.drop(columns=["answer_text"])
+    return outputs,score_df,readability_df
+
+
+def main() -> None:
+    warnings.filterwarnings("ignore",message="Sample size too small for normal approximation.")
+    _ensure_output_dirs();set_plot_theme()
+    outputs,scores,readability=compute_results()
+    _save_tables(outputs)
+    plot_overall_quality(scores,config.FIGURE_DIR,"Figure_1")
+    plot_question_heatmap(outputs["question_score_heatmap"],config.FIGURE_DIR,"Figure_2")
+    plot_question_difficulty_scatter(outputs["question_difficulty_summary"],config.FIGURE_DIR,"Figure_3")
+    plot_readability(readability,config.FIGURE_DIR,"Figure_4")
+    plot_risk_theme(outputs["risk_theme_summary"],config.FIGURE_DIR,"Figure_5")
+    plot_high_score_high_risk_labels(outputs["high_score_high_risk_label_summary"],config.FIGURE_DIR,"Figure_6")
+    print("Analysis complete.")
+
+
+if __name__ == "__main__":main()
