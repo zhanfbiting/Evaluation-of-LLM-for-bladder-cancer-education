@@ -1,0 +1,10 @@
+﻿outcome,model_a,model_b,n_pairs,statistic,p_value,p_value_bonferroni,method
+clinical_content_subtotal_0_8,DeepSeek,Doubao,20,5.0,0.00044186775295553123,0.0013256032588665938,approx
+clinical_content_subtotal_0_8,DeepSeek,Yuanbao,20,45.5,0.6556233105448941,1.0,approx
+clinical_content_subtotal_0_8,Doubao,Yuanbao,20,0.0,0.000180770890988371,0.000542312672965113,approx
+full_composite_0_10,DeepSeek,Doubao,20,4.0,0.0003751832317797426,0.0011255496953392278,approx
+full_composite_0_10,DeepSeek,Yuanbao,20,57.0,0.5644395233058557,1.0,approx
+full_composite_0_10,Doubao,Yuanbao,20,0.0,0.00027071205540436083,0.0008121361662130826,approx
+evidence_source_timeliness_0_2,DeepSeek,Doubao,20,0.0,0.025347318677468252,0.07604195603240475,approx
+evidence_source_timeliness_0_2,DeepSeek,Yuanbao,20,2.5,0.31731050786291415,0.9519315235887424,approx
+evidence_source_timeliness_0_2,Doubao,Yuanbao,20,8.0,0.25683925795785656,0.7705177738735697,approx
